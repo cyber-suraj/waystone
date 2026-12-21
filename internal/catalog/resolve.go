@@ -4,12 +4,18 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log/slog"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/bochlab/waystone/internal/auth"
 )
+
+// Visit counts are best effort; don't make a valid redirect wait for the
+// database's usual write lock timeout.
+const visitAccountingTimeout = 100 * time.Millisecond
 
 func (s Store) Resolve(ctx context.Context, user auth.User, provider, input string, navigate bool) (Resolution, error) {
 	result := Resolution{Suggestions: []Shortcut{}}
@@ -58,18 +64,23 @@ func (s Store) Resolve(ctx context.Context, user auth.User, provider, input stri
 		return result, nil
 	}
 	if navigate {
-		err = s.transaction(ctx, func(tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx, "UPDATE providers SET uses=uses+1 WHERE id=$1", providerID); err != nil {
+		visitCtx, cancel := context.WithTimeout(ctx, visitAccountingTimeout)
+		defer cancel()
+		if err := s.transaction(visitCtx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(visitCtx, "UPDATE providers SET uses=uses+1 WHERE id=$1", providerID); err != nil {
 				return err
 			}
 			if id != "" {
-				_, err := tx.ExecContext(ctx, "UPDATE shortcuts SET uses=uses+1 WHERE id=$1", id)
+				_, err := tx.ExecContext(visitCtx, "UPDATE shortcuts SET uses=uses+1 WHERE id=$1", id)
 				return err
 			}
 			return nil
-		})
+		}); err != nil {
+			// Database errors may contain query values or other private details.
+			slog.Warn("could not record redirect visit", "timed_out", errors.Is(visitCtx.Err(), context.DeadlineExceeded))
+		}
 	}
-	return result, err
+	return result, nil
 }
 
 func (s Store) suggestions(ctx context.Context, user auth.User, provider, q string) ([]Shortcut, error) {

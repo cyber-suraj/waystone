@@ -111,6 +111,37 @@ func exercise(t *testing.T, dsn string) {
 	if get("/s/go?q=files", 302) != "http://storage.local" || get("/s/git?q=a+%26+b", 302) != "https://git.example/search?q=a%20%26%20b" {
 		t.Fatal("redirect")
 	}
+	// A preview of an existing shortcut does not add a visit.
+	if !strings.Contains(get("/api/resolve?provider=go&q=files", 200), "storage.local") {
+		t.Fatal("preview")
+	}
+	checkVisits := func() {
+		t.Helper()
+		var provider, shortcut int
+		err := db.QueryRowContext(t.Context(), "SELECT p.uses,s.uses FROM providers p JOIN shortcuts s ON p.key=s.provider WHERE p.key='go' AND s.keyword='nas'").Scan(&provider, &shortcut)
+		if err != nil || provider != 1 || shortcut != 1 {
+			t.Fatalf("visits: provider=%d shortcut=%d err=%v; want 1 each", provider, shortcut, err)
+		}
+	}
+	checkVisits()
+	// Fail only the shortcut update. The provider update must roll back, but
+	// the client should still get the URL resolved before accounting began.
+	block := "ALTER TABLE shortcuts ADD CONSTRAINT no_visit_updates CHECK (uses<=1)"
+	unblock := "ALTER TABLE shortcuts DROP CONSTRAINT no_visit_updates"
+	if dsn == "" {
+		block = "CREATE TRIGGER no_visit_updates BEFORE UPDATE OF uses ON shortcuts BEGIN SELECT RAISE(ABORT, 'test visit write failure'); END"
+		unblock = "DROP TRIGGER no_visit_updates"
+	}
+	if _, err := db.ExecContext(t.Context(), block); err != nil {
+		t.Fatal(err)
+	}
+	if got := get("/s/go?q=files", 302); got != "http://storage.local" {
+		t.Errorf("unexpected redirect: %q", got)
+	}
+	checkVisits()
+	if _, err := db.ExecContext(t.Context(), unblock); err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(get("/api/resolve?provider=go&q=na", 200), "storage.local") {
 		t.Fatal("suggestion")
 	}
